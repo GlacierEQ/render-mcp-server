@@ -2,7 +2,6 @@ package owner
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/render-oss/render-mcp-server/pkg/client"
 	"github.com/render-oss/render-mcp-server/pkg/pointers"
@@ -12,11 +11,24 @@ type ListInput struct {
 	Name string
 }
 
-type Repo struct {
-	client *client.ClientWithResponses
+type ownerRepoClient interface {
+	ListOwnersWithResponse(
+		ctx context.Context,
+		params *client.ListOwnersParams,
+		reqEditors ...client.RequestEditorFn,
+	) (*client.ListOwnersResponse, error)
+	RetrieveOwnerWithResponse(
+		ctx context.Context,
+		id string,
+		reqEditors ...client.RequestEditorFn,
+	) (*client.RetrieveOwnerResponse, error)
 }
 
-func NewRepo(client *client.ClientWithResponses) *Repo {
+type Repo struct {
+	client ownerRepoClient
+}
+
+func NewRepo(client ownerRepoClient) *Repo {
 	return &Repo{client: client}
 }
 
@@ -31,12 +43,13 @@ func (r *Repo) ListOwners(ctx context.Context, input ListInput) ([]*client.Owner
 		return nil, err
 	}
 
-	if err := client.ErrorFromResponse(resp); err != nil {
+	res, err := client.BodyFromResponse(ctx, resp.JSON200, resp)
+	if err != nil {
 		return nil, err
 	}
 
-	var owners []*client.Owner
-	for _, ownerWithCursor := range *resp.JSON200 {
+	owners := make([]*client.Owner, 0, len(*res))
+	for _, ownerWithCursor := range *res {
 		owners = append(owners, ownerWithCursor.Owner)
 	}
 
@@ -49,9 +62,5 @@ func (r *Repo) RetrieveOwner(ctx context.Context, id string) (*client.Owner, err
 		return nil, err
 	}
 
-	if resp.JSON200 == nil {
-		return nil, fmt.Errorf("unexpected response: %v", resp.Status())
-	}
-
-	return resp.JSON200, nil
+	return client.BodyFromResponse(ctx, resp.JSON200, resp)
 }

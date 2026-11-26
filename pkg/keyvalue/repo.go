@@ -12,7 +12,6 @@ import (
 type keyValueRepoClient interface {
 	ListKeyValueWithResponse(ctx context.Context, params *client.ListKeyValueParams, reqEditors ...client.RequestEditorFn) (*client.ListKeyValueResponse, error)
 	RetrieveKeyValueWithResponse(ctx context.Context, id string, reqEditors ...client.RequestEditorFn) (*client.RetrieveKeyValueResponse, error)
-	RetrieveKeyValueConnectionInfoWithResponse(ctx context.Context, id string, reqEditors ...client.RequestEditorFn) (*client.RetrieveKeyValueConnectionInfoResponse, error)
 	CreateKeyValueWithResponse(ctx context.Context, body client.KeyValuePOSTInput, reqEditors ...client.RequestEditorFn) (*client.CreateKeyValueResponse, error)
 }
 
@@ -39,12 +38,13 @@ func (r *Repo) ListKeyValue(ctx context.Context, params *client.ListKeyValuePara
 		return nil, err
 	}
 
-	if err := client.ErrorFromResponse(resp); err != nil {
+	res, err := client.BodyFromResponse(ctx, resp.JSON200, resp)
+	if err != nil {
 		return nil, err
 	}
 
-	kvs := make([]*client.KeyValue, 0, len(*resp.JSON200))
-	for _, kv := range *resp.JSON200 {
+	kvs := make([]*client.KeyValue, 0, len(*res))
+	for _, kv := range *res {
 		kvs = append(kvs, &kv.KeyValue)
 	}
 
@@ -57,11 +57,7 @@ func (r *Repo) GetKeyValue(ctx context.Context, id string) (*client.KeyValueDeta
 		return nil, err
 	}
 
-	if err := client.ErrorFromResponse(resp); err != nil {
-		return nil, err
-	}
-
-	return resp.JSON200, nil
+	return client.BodyFromResponse(ctx, resp.JSON200, resp)
 }
 
 func (r *Repo) CreateKeyValue(ctx context.Context, input client.KeyValuePOSTInput) (*client.KeyValueDetail, error) {
@@ -74,9 +70,5 @@ func (r *Repo) CreateKeyValue(ctx context.Context, input client.KeyValuePOSTInpu
 		return nil, err
 	}
 
-	if err := client.ErrorFromResponse(resp); err != nil {
-		return nil, err
-	}
-
-	return resp.JSON201, nil
+	return client.BodyFromResponse(ctx, resp.JSON201, resp)
 }

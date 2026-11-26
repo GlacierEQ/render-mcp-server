@@ -3,12 +3,16 @@ package validate
 import (
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/render-oss/render-mcp-server/pkg/client"
+	envvar "github.com/render-oss/render-mcp-server/pkg/client/envvar"
 	pgclient "github.com/render-oss/render-mcp-server/pkg/client/postgres"
 	"github.com/render-oss/render-mcp-server/pkg/config"
+	"github.com/render-oss/render-mcp-server/pkg/mcpserver"
 	"github.com/render-oss/render-mcp-server/pkg/pointers"
+	"github.com/robfig/cron"
 )
 
 func RequiredToolParam[T any](request mcp.CallToolRequest, param string) (T, error) {
@@ -81,12 +85,12 @@ func OptionalToolArrayParam[T any](request mcp.CallToolRequest, param string) ([
 	return outputArray, true, nil
 }
 
-func EnvVars(request mcp.CallToolRequest) ([]client.EnvVarInput, bool, error) {
+func EnvVars(request mcp.CallToolRequest) ([]envvar.EnvVarInput, bool, error) {
 	if _, ok := request.GetArguments()["envVars"]; !ok {
 		return nil, false, nil
 	}
 
-	var envVars client.EnvVarInputArray
+	var envVars envvar.EnvVarInputArray
 	invalidErr := errors.New("parameter envVars is not of expected type")
 	if envVarsRaw, ok := request.GetArguments()["envVars"]; ok && envVarsRaw != nil {
 		envVarsSlice, ok := envVarsRaw.([]interface{})
@@ -110,8 +114,8 @@ func EnvVars(request mcp.CallToolRequest) ([]client.EnvVarInput, bool, error) {
 				return nil, false, invalidErr
 			}
 
-			var envVarInput client.EnvVarInput
-			envVarKeyValue := client.EnvVarKeyValue{
+			var envVarInput envvar.EnvVarInput
+			envVarKeyValue := envvar.EnvVarKeyValue{
 				Key:   key,
 				Value: value,
 			}
@@ -126,60 +130,38 @@ func EnvVars(request mcp.CallToolRequest) ([]client.EnvVarInput, bool, error) {
 	return envVars, true, nil
 }
 
-func PaidPlan(plan string) (*client.PaidPlan, error) {
-	switch client.PaidPlan(plan) {
-	case client.PaidPlanStarter, client.PaidPlanStandard, client.PaidPlanPro,
-		client.PaidPlanProMax, client.PaidPlanProPlus, client.PaidPlanProUltra:
-		return pointers.From(client.PaidPlan(plan)), nil
-	case "free":
-		return nil, fmt.Errorf("MCP server doesn't support free plans. "+
-			"If you're looking to create a free service, use the dashboard at: %s", config.DashboardURL())
-	default:
-		return nil, fmt.Errorf("invalid paid plan: %s", plan)
+func ServicePlan(plan string) (*client.PaidPlan, error) {
+	paidPlan := client.PaidPlan(plan)
+	if slices.Contains(mcpserver.ValidServicePlanValues, paidPlan) {
+		return &paidPlan, nil
 	}
+	return nil, fmt.Errorf("invalid service plan: %s", plan)
 }
 
 func KeyValuePlan(plan string) (*client.KeyValuePlan, error) {
-	switch client.KeyValuePlan(plan) {
-	case client.KeyValuePlanFree, client.KeyValuePlanStarter, client.KeyValuePlanStandard, client.KeyValuePlanPro, client.KeyValuePlanProPlus:
-		return pointers.From(client.KeyValuePlan(plan)), nil
-	case client.KeyValuePlanCustom:
+	kvPlan := client.KeyValuePlan(plan)
+	switch {
+	case kvPlan == client.KeyValuePlanCustom:
 		return nil, fmt.Errorf("MCP server doesn't support custom Key Value plans. "+
 			"If you're looking to create a Key Value instance with a custom plan, use the dashboard at: %s/%s", config.DashboardURL(), "new/redis")
+	case kvPlan.Valid():
+		return pointers.From(kvPlan), nil
 	default:
 		return nil, fmt.Errorf("invalid Key Value plan: %s", plan)
 	}
 }
 
 func PostgresPlan(plan string) (pgclient.PostgresPlans, error) {
-	switch pgclient.PostgresPlans(plan) {
-	case pgclient.Free,
-		pgclient.Basic256mb,
-		pgclient.Basic1gb,
-		pgclient.Basic4gb,
-		pgclient.Pro4gb,
-		pgclient.Pro8gb,
-		pgclient.Pro16gb,
-		pgclient.Pro32gb,
-		pgclient.Pro64gb,
-		pgclient.Pro128gb,
-		pgclient.Pro192gb,
-		pgclient.Pro256gb,
-		pgclient.Pro384gb,
-		pgclient.Pro512gb,
-		pgclient.Accelerated16gb,
-		pgclient.Accelerated32gb,
-		pgclient.Accelerated64gb,
-		pgclient.Accelerated128gb,
-		pgclient.Accelerated256gb,
-		pgclient.Accelerated384gb,
-		pgclient.Accelerated512gb,
-		pgclient.Accelerated768gb,
-		pgclient.Accelerated1024gb:
-		return pgclient.PostgresPlans(plan), nil
-	case pgclient.Custom:
+	pgPlan := pgclient.PostgresPlans(plan)
+	switch {
+	case pgPlan == pgclient.Custom:
 		return "", fmt.Errorf("MCP server doesn't support custom Postgres plans. "+
 			"If you're looking to create a Postgres instance with a custom plan, use the dashboard at: %s/%s", config.DashboardURL(), "new/database")
+	// PostgresPlans.Valid() would also admit the deprecated legacy tier names
+	// (starter/standard/pro/pro_plus); membership in the modern source-of-truth
+	// list keeps those rejected.
+	case slices.Contains(mcpserver.ValidPostgresPlanValues, pgPlan):
+		return pgPlan, nil
 	default:
 		return "", fmt.Errorf("invalid Postgres plan: %s", plan)
 	}
@@ -194,4 +176,12 @@ func PostgresDiskSizeGb(diskSizeGb int) error {
 		return nil
 	}
 	return fmt.Errorf("diskSizeGb can be 0 for the free plan, otherwise it must be either 1, or a multiple of 5")
+}
+
+// CronSchedule checks a cron expression with the same parser the Render API uses.
+func CronSchedule(schedule string) error {
+	if _, err := cron.ParseStandard(schedule); err != nil {
+		return fmt.Errorf("invalid schedule expression %q: %w (expected 5 fields: minute hour day-of-month month day-of-week)", schedule, err)
+	}
+	return nil
 }

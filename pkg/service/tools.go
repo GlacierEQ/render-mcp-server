@@ -7,7 +7,9 @@ import (
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 	"github.com/render-oss/render-mcp-server/pkg/client"
+	envvar "github.com/render-oss/render-mcp-server/pkg/client/envvar"
 	"github.com/render-oss/render-mcp-server/pkg/config"
+	"github.com/render-oss/render-mcp-server/pkg/deploy"
 	"github.com/render-oss/render-mcp-server/pkg/mcpserver"
 	"github.com/render-oss/render-mcp-server/pkg/pointers"
 	"github.com/render-oss/render-mcp-server/pkg/session"
@@ -16,15 +18,17 @@ import (
 
 func Tools(c *client.ClientWithResponses) []server.ServerTool {
 	serviceRepo := NewRepo(c)
+	deployRepo := deploy.NewRepo(c)
 
 	return []server.ServerTool{
 		listServices(serviceRepo),
 		getService(serviceRepo),
 		createWebService(serviceRepo),
 		createStaticSite(serviceRepo),
-		updateWebService(),
-		updateStaticSite(),
-		updateEnvVars(serviceRepo),
+		createCronJob(serviceRepo),
+		runCronJob(serviceRepo),
+		cancelCronJobRun(serviceRepo),
+		updateEnvVars(serviceRepo, deployRepo),
 	}
 }
 
@@ -33,9 +37,10 @@ func listServices(serviceRepo *Repo) server.ServerTool {
 		Tool: mcp.NewTool("list_services",
 			mcp.WithDescription("List all services in your Render account"),
 			mcp.WithToolAnnotation(mcp.ToolAnnotation{
-				Title:         "List services",
-				ReadOnlyHint:  pointers.From(true),
-				OpenWorldHint: pointers.From(true),
+				Title:           "List services",
+				ReadOnlyHint:    pointers.From(true),
+				DestructiveHint: pointers.From(false),
+				OpenWorldHint:   pointers.From(false),
 			}),
 			mcp.WithBoolean("includePreviews",
 				mcp.Description("Whether to include preview services in the response. Defaults to false."),
@@ -71,9 +76,10 @@ func getService(serviceRepo *Repo) server.ServerTool {
 		Tool: mcp.NewTool("get_service",
 			mcp.WithDescription("Get details about a specific service"),
 			mcp.WithToolAnnotation(mcp.ToolAnnotation{
-				Title:         "Get service details",
-				ReadOnlyHint:  pointers.From(true),
-				OpenWorldHint: pointers.From(true),
+				Title:           "Get service details",
+				ReadOnlyHint:    pointers.From(true),
+				DestructiveHint: pointers.From(false),
+				OpenWorldHint:   pointers.From(false),
 			}),
 			mcp.WithString("serviceId",
 				mcp.Required(),
@@ -107,15 +113,16 @@ func createWebService(serviceRepo *Repo) server.ServerTool {
 			mcp.WithDescription("Create a new web service in your Render account. "+
 				"A web service is a public-facing service that can be accessed by users on the internet. "+
 				"By default, these services are automatically deployed when the specified branch is updated "+
-				"and do not require a manual trigger of a deploy. The user should only be prompted to manually trigger a deploy if auto-deploy is disabled."+
-				"This tool is currently limited to support only a subset of the web service configuration parameters."+
-				"It also only supports web services which don't use Docker, or a container registry."+
+				"and do not require a manual trigger of a deploy. The user should only be prompted to manually trigger a deploy if auto-deploy is disabled. "+
+				"This tool is currently limited to support only a subset of the web service configuration parameters. "+
+				"Deploying prebuilt images from a container registry is not supported. "+
 				"To create a service without those limitations, please use the dashboard at: "+config.DashboardURL()+"/web/new"),
 			mcp.WithToolAnnotation(mcp.ToolAnnotation{
-				Title:          "Create web service",
-				ReadOnlyHint:   pointers.From(false),
-				IdempotentHint: pointers.From(false),
-				OpenWorldHint:  pointers.From(true),
+				Title:           "Create web service",
+				ReadOnlyHint:    pointers.From(false),
+				DestructiveHint: pointers.From(false),
+				IdempotentHint:  pointers.From(false),
+				OpenWorldHint:   pointers.From(true),
 			}),
 			mcp.WithString("name",
 				mcp.Required(),
@@ -139,16 +146,26 @@ func createWebService(serviceRepo *Repo) server.ServerTool {
 			),
 			mcp.WithString("plan",
 				mcp.Description("The pricing plan for your service. Different plans offer different levels of resources and features."),
-				mcp.Enum(mcpserver.EnumValuesFromClientType(client.PaidPlanStarter, client.PaidPlanStandard, client.PaidPlanPro, client.PaidPlanProMax, client.PaidPlanProPlus, client.PaidPlanProUltra)...),
-				mcp.DefaultString(string(client.PaidPlanStarter)),
+				mcp.Enum(mcpserver.ServicePlanEnumValues()...),
+				mcp.DefaultString(string(client.PlanFree)),
 			),
 			mcp.WithString("buildCommand",
-				mcp.Required(),
-				mcp.Description("The command used to build your service. For example, 'npm run build' for Node.js or 'pip install -r requirements.txt' for Python."),
+				mcp.Description("The command used to build your service. For example, 'npm run build' for Node.js or 'pip install -r requirements.txt' for Python. Required unless runtime is 'docker'."),
 			),
 			mcp.WithString("startCommand",
-				mcp.Required(),
-				mcp.Description("The command used to start your service. For example, 'npm start' for Node.js or 'gunicorn app:app' for Python."),
+				mcp.Description("The command used to start your service. For example, 'npm start' for Node.js or 'gunicorn app:app' for Python. Required unless runtime is 'docker'."),
+			),
+			mcp.WithString("dockerfilePath",
+				mcp.Description("Path to the Dockerfile, relative to the repository root. Defaults to './Dockerfile'. Applies when runtime is 'docker'."),
+				mcp.DefaultString("./Dockerfile"),
+			),
+			mcp.WithString("dockerContext",
+				mcp.Description("Build context directory, relative to the repository root. Defaults to '.'. Applies when runtime is 'docker'."),
+				mcp.DefaultString("."),
+			),
+			mcp.WithString("dockerCommand",
+				mcp.Description("Overrides the image's startup command. When omitted, uses the Dockerfile's ENTRYPOINT and CMD. An empty string also uses that default. Applies when runtime is 'docker'."),
+				mcp.DefaultString(""),
 			),
 			mcp.WithString("region",
 				mcp.Description("The geographic region where your service will be deployed. Defaults to Oregon. Choose the region closest to your users for best performance."),
@@ -203,39 +220,26 @@ func createValidatedWebServiceRequest(ctx context.Context, request mcp.CallToolR
 		return nil, err
 	}
 
-	buildCommand, err := validate.RequiredToolParam[string](request, "buildCommand")
+	envSpecificDetails, err := validatedWebServiceRuntimeDetails(request, client.ServiceRuntime(runtime))
 	if err != nil {
-		return nil, err
-	}
-
-	startCommand, err := validate.RequiredToolParam[string](request, "startCommand")
-	if err != nil {
-		return nil, err
-	}
-
-	nativeEnvironmentDetails := client.NativeEnvironmentDetailsPOST{
-		BuildCommand: buildCommand,
-		StartCommand: startCommand,
-	}
-
-	envSpecificDetails := client.EnvSpecificDetailsPOST{}
-	if err = envSpecificDetails.FromNativeEnvironmentDetailsPOST(nativeEnvironmentDetails); err != nil {
 		return nil, err
 	}
 
 	webServiceDetailsPOST := client.WebServiceDetailsPOST{
 		Runtime:            client.ServiceRuntime(runtime),
-		EnvSpecificDetails: &envSpecificDetails,
+		EnvSpecificDetails: envSpecificDetails,
 	}
 
 	if plan, ok, err := validate.OptionalToolParam[string](request, "plan"); err != nil {
 		return nil, err
 	} else if ok {
-		paidPlan, err := validate.PaidPlan(plan)
+		servicePlan, err := validate.ServicePlan(plan)
 		if err != nil {
 			return nil, err
 		}
-		webServiceDetailsPOST.Plan = paidPlan
+		webServiceDetailsPOST.Plan = (*client.Plan)(servicePlan)
+	} else {
+		webServiceDetailsPOST.Plan = pointers.From(client.Plan("free"))
 	}
 
 	if region, ok, err := validate.OptionalToolParam[string](request, "region"); err != nil {
@@ -250,6 +254,92 @@ func createValidatedWebServiceRequest(ctx context.Context, request mcp.CallToolR
 	}
 
 	return validatedCreateServiceRequest(ctx, request, client.WebService, &serviceDetails)
+}
+
+func validatedWebServiceRuntimeDetails(
+	request mcp.CallToolRequest,
+	runtime client.ServiceRuntime,
+) (*client.EnvSpecificDetailsPOST, error) {
+	var details client.EnvSpecificDetailsPOST
+	if runtime != client.ServiceRuntimeDocker {
+		commands, err := validatedNativeCommands(request)
+		if err != nil {
+			return nil, err
+		}
+		if err := details.FromNativeEnvironmentDetailsPOST(commands); err != nil {
+			return nil, err
+		}
+		return &details, nil
+	}
+
+	settings, err := validatedDockerSettings(request)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := details.FromDockerDetailsPOST(client.DockerDetailsPOST{
+		DockerfilePath: &settings.dockerfilePath,
+		DockerContext:  &settings.dockerContext,
+		DockerCommand:  &settings.dockerCommand,
+	}); err != nil {
+		return nil, err
+	}
+	return &details, nil
+}
+
+type dockerSettings struct {
+	dockerfilePath string
+	dockerContext  string
+	dockerCommand  string
+}
+
+func validatedDockerSettings(request mcp.CallToolRequest) (dockerSettings, error) {
+	settings := dockerSettings{
+		dockerfilePath: "./Dockerfile",
+		dockerContext:  ".",
+		dockerCommand:  "",
+	}
+
+	path, hasPath, err := validate.OptionalToolParam[string](request, "dockerfilePath")
+	if err != nil {
+		return dockerSettings{}, err
+	}
+	if hasPath {
+		settings.dockerfilePath = path
+	}
+
+	buildContext, hasContext, err := validate.OptionalToolParam[string](request, "dockerContext")
+	if err != nil {
+		return dockerSettings{}, err
+	}
+	if hasContext {
+		settings.dockerContext = buildContext
+	}
+
+	command, hasCommand, err := validate.OptionalToolParam[string](request, "dockerCommand")
+	if err != nil {
+		return dockerSettings{}, err
+	}
+	if hasCommand {
+		settings.dockerCommand = command
+	}
+
+	return settings, nil
+}
+
+func validatedNativeCommands(request mcp.CallToolRequest) (client.NativeEnvironmentDetailsPOST, error) {
+	buildCommand, err := validate.RequiredToolParam[string](request, "buildCommand")
+	if err != nil {
+		return client.NativeEnvironmentDetailsPOST{}, err
+	}
+	startCommand, err := validate.RequiredToolParam[string](request, "startCommand")
+	if err != nil {
+		return client.NativeEnvironmentDetailsPOST{}, err
+	}
+	return client.NativeEnvironmentDetailsPOST{
+		BuildCommand: buildCommand,
+		StartCommand: startCommand,
+	}, nil
 }
 
 func validatedCreateServiceRequest(ctx context.Context, request mcp.CallToolRequest, serviceType client.ServiceType, serviceDetails *client.ServicePOST_ServiceDetails) (*client.CreateServiceJSONRequestBody, error) {
@@ -306,10 +396,11 @@ func createStaticSite(serviceRepo *Repo) server.ServerTool {
 				"This tool is currently limited to support only a subset of the static site configuration parameters."+
 				"To create a static site without those limitations, please use the dashboard at: "+config.DashboardURL()+"/static/new"),
 			mcp.WithToolAnnotation(mcp.ToolAnnotation{
-				Title:          "Create static site",
-				ReadOnlyHint:   pointers.From(false),
-				IdempotentHint: pointers.From(false),
-				OpenWorldHint:  pointers.From(true),
+				Title:           "Create static site",
+				ReadOnlyHint:    pointers.From(false),
+				DestructiveHint: pointers.From(false),
+				IdempotentHint:  pointers.From(false),
+				OpenWorldHint:   pointers.From(true),
 			}),
 			mcp.WithString("name",
 				mcp.Required(),
@@ -400,14 +491,214 @@ func createValidatedStaticSiteRequest(ctx context.Context, request mcp.CallToolR
 	return validatedCreateServiceRequest(ctx, request, client.StaticSite, &serviceDetails)
 }
 
+func createCronJob(serviceRepo *Repo) server.ServerTool {
+	return server.ServerTool{
+		Tool: mcp.NewTool("create_cron_job",
+			mcp.WithDescription("Create a new cron job in your Render account. "+
+				"A cron job is a scheduled task that runs on a recurring schedule specified using cron syntax. "+
+				"Cron jobs are ideal for background tasks like data processing, cleanup operations, sending emails, or generating reports. "+
+				"By default, these services are automatically deployed when the specified branch is updated. "+
+				"This tool is currently limited to support only a subset of the cron job configuration parameters. "+
+				"Deploying prebuilt images from a container registry is not supported. "+
+				"To create a cron job without those limitations, please use the dashboard at: "+config.DashboardURL()+"/create"),
+			mcp.WithToolAnnotation(mcp.ToolAnnotation{
+				Title:           "Create cron job",
+				ReadOnlyHint:    pointers.From(false),
+				DestructiveHint: pointers.From(false),
+				IdempotentHint:  pointers.From(false),
+				OpenWorldHint:   pointers.From(true),
+			}),
+			mcp.WithString("name",
+				mcp.Required(),
+				mcp.Description("A unique name for your cron job."),
+			),
+			mcp.WithString("schedule",
+				mcp.Required(),
+				mcp.Description("The cron schedule expression that determines when the job runs. "+
+					"Uses standard cron syntax with 5 fields: minute (0-59), hour (0-23), day of month (1-31), month (1-12), day of week (0-6, Sunday=0). "+
+					"Examples: '0 0 * * *' (daily at midnight), '*/15 * * * *' (every 15 minutes), '0 9 * * 1-5' (weekdays at 9am), '0 0 1 * *' (first day of each month at midnight). "+
+					"For natural language requests like 'every hour' or 'daily at 3pm', convert to cron syntax."),
+			),
+			mcp.WithString("repo",
+				mcp.Description("The repository containing the source code for your cron job. Must be a valid Git URL that Render can clone and deploy. Do not include the branch in the repo string. You can instead supply a 'branch' parameter."),
+			),
+			mcp.WithString("branch",
+				mcp.Description("The repository branch to deploy. This branch will be deployed when you manually trigger deploys and when auto-deploy is enabled. If left empty, this will fall back to the default branch of the repository."),
+			),
+			mcp.WithString("autoDeploy",
+				mcp.Description("Whether to automatically deploy the cron job when the specified branch is updated. Defaults to 'yes'."),
+				mcp.Enum(string(client.AutoDeployYes), string(client.AutoDeployNo)),
+				mcp.DefaultString(string(client.AutoDeployYes)),
+			),
+			mcp.WithString("runtime",
+				mcp.Required(),
+				mcp.Description("The runtime environment for your cron job. This determines how your job is built and run."),
+				mcp.Enum("node", "python", "go", "rust", "ruby", "elixir", "docker"),
+			),
+			mcp.WithString("plan",
+				mcp.Description("The pricing plan for your cron job. Different plans offer different levels of resources and features."),
+				mcp.Enum(mcpserver.ServicePlanEnumValues()...),
+				mcp.DefaultString(string(client.PlanStarter)),
+			),
+			mcp.WithString("buildCommand",
+				mcp.Description("The command used to build your cron job. For example, 'npm install' for Node.js or 'pip install -r requirements.txt' for Python. Required unless runtime is 'docker'."),
+			),
+			mcp.WithString("startCommand",
+				mcp.Description("The command that runs when your cron job executes. For example, 'node scripts/cleanup.js' for Node.js or 'python scripts/process_data.py' for Python. Required unless runtime is 'docker'."),
+			),
+			mcp.WithString("dockerfilePath",
+				mcp.Description("Path to the Dockerfile, relative to the repository root. Defaults to './Dockerfile'. Applies when runtime is 'docker'."),
+				mcp.DefaultString("./Dockerfile"),
+			),
+			mcp.WithString("dockerContext",
+				mcp.Description("Build context directory, relative to the repository root. Defaults to '.'. Applies when runtime is 'docker'."),
+				mcp.DefaultString("."),
+			),
+			mcp.WithString("dockerCommand",
+				mcp.Description("Overrides the image's startup command. When omitted, uses the Dockerfile's ENTRYPOINT and CMD. An empty string also uses that default. Applies when runtime is 'docker'."),
+				mcp.DefaultString(""),
+			),
+			mcp.WithString("region",
+				mcp.Description("The geographic region where your cron job will be deployed. Defaults to Oregon."),
+				mcp.Enum(mcpserver.RegionEnumValues()...),
+				mcp.DefaultString(string(client.Oregon)),
+			),
+			mcp.WithArray("envVars",
+				mcp.Description("Environment variables to set for your cron job. These are exposed during builds and at runtime."),
+				mcp.Items(
+					map[string]interface{}{
+						"type":                 "object",
+						"additionalProperties": false,
+						"required":             []string{"key", "value"},
+						"properties": map[string]interface{}{
+							"key": map[string]interface{}{
+								"type":        "string",
+								"description": "The name of the environment variable",
+							},
+							"value": map[string]interface{}{
+								"type":        "string",
+								"description": "The value of the environment variable",
+							},
+						},
+					},
+				),
+			),
+		),
+		Handler: func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			requestBody, err := createValidatedCronJobRequest(ctx, request)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			response, err := serviceRepo.CreateService(ctx, *requestBody)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			respJSON, err := json.Marshal(response)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			return mcp.NewToolResultText(string(respJSON)), nil
+		},
+	}
+}
+
+func createValidatedCronJobRequest(ctx context.Context, request mcp.CallToolRequest) (*client.CreateServiceJSONRequestBody, error) {
+	runtime, err := validate.RequiredToolParam[string](request, "runtime")
+	if err != nil {
+		return nil, err
+	}
+
+	envSpecificDetails, err := validatedCronJobRuntimeDetails(request, client.ServiceRuntime(runtime))
+	if err != nil {
+		return nil, err
+	}
+
+	schedule, err := validate.RequiredToolParam[string](request, "schedule")
+	if err != nil {
+		return nil, err
+	}
+
+	if err := validate.CronSchedule(schedule); err != nil {
+		return nil, err
+	}
+
+	cronJobDetailsPOST := client.CronJobDetailsPOST{
+		Runtime:            client.ServiceRuntime(runtime),
+		Schedule:           schedule,
+		EnvSpecificDetails: envSpecificDetails,
+	}
+
+	if plan, ok, err := validate.OptionalToolParam[string](request, "plan"); err != nil {
+		return nil, err
+	} else if ok {
+		servicePlan, err := validate.ServicePlan(plan)
+		if err != nil {
+			return nil, err
+		}
+		cronJobDetailsPOST.Plan = servicePlan
+	}
+
+	if region, ok, err := validate.OptionalToolParam[string](request, "region"); err != nil {
+		return nil, err
+	} else if ok {
+		cronJobDetailsPOST.Region = (*client.Region)(&region)
+	}
+
+	serviceDetails := client.ServicePOST_ServiceDetails{}
+	if err = serviceDetails.FromCronJobDetailsPOST(cronJobDetailsPOST); err != nil {
+		return nil, err
+	}
+
+	return validatedCreateServiceRequest(ctx, request, client.CronJob, &serviceDetails)
+}
+
+func validatedCronJobRuntimeDetails(
+	request mcp.CallToolRequest,
+	runtime client.ServiceRuntime,
+) (*client.EnvSpecificDetails, error) {
+	var details client.EnvSpecificDetails
+	if runtime != client.ServiceRuntimeDocker {
+		commands, err := validatedNativeCommands(request)
+		if err != nil {
+			return nil, err
+		}
+		if err := details.FromNativeEnvironmentDetails(client.NativeEnvironmentDetails{
+			BuildCommand: commands.BuildCommand,
+			StartCommand: commands.StartCommand,
+		}); err != nil {
+			return nil, err
+		}
+		return &details, nil
+	}
+
+	settings, err := validatedDockerSettings(request)
+	if err != nil {
+		return nil, err
+	}
+
+	if err := details.FromDockerDetails(client.DockerDetails{
+		DockerfilePath: settings.dockerfilePath,
+		DockerContext:  settings.dockerContext,
+		DockerCommand:  settings.dockerCommand,
+	}); err != nil {
+		return nil, err
+	}
+	return &details, nil
+}
+
 func updateWebService() server.ServerTool {
 	return server.ServerTool{
 		Tool: mcp.NewTool("update_web_service",
 			mcp.WithDescription("Update an existing web service in your Render account."),
 			mcp.WithToolAnnotation(mcp.ToolAnnotation{
-				Title:          "Update web service",
-				ReadOnlyHint:   pointers.From(true),
-				IdempotentHint: pointers.From(true),
+				Title:           "Update web service",
+				ReadOnlyHint:    pointers.From(true),
+				DestructiveHint: pointers.From(false),
+				IdempotentHint:  pointers.From(true),
+				OpenWorldHint:   pointers.From(false),
 			}),
 			mcp.WithString("serviceId",
 				mcp.Required(),
@@ -433,9 +724,11 @@ func updateStaticSite() server.ServerTool {
 		Tool: mcp.NewTool("update_static_site",
 			mcp.WithDescription("Update an existing static site in your Render account."),
 			mcp.WithToolAnnotation(mcp.ToolAnnotation{
-				Title:          "Update static site",
-				ReadOnlyHint:   pointers.From(true),
-				IdempotentHint: pointers.From(true),
+				Title:           "Update static site",
+				ReadOnlyHint:    pointers.From(true),
+				DestructiveHint: pointers.From(false),
+				IdempotentHint:  pointers.From(true),
+				OpenWorldHint:   pointers.From(false),
 			}),
 			mcp.WithString("serviceId",
 				mcp.Required(),
@@ -456,7 +749,141 @@ func updateStaticSite() server.ServerTool {
 	}
 }
 
-func updateEnvVars(serviceRepo *Repo) server.ServerTool {
+func updateCronJob() server.ServerTool {
+	return server.ServerTool{
+		Tool: mcp.NewTool("update_cron_job",
+			mcp.WithDescription("Update an existing cron job in your Render account."),
+			mcp.WithToolAnnotation(mcp.ToolAnnotation{
+				Title:           "Update cron job",
+				ReadOnlyHint:    pointers.From(true),
+				DestructiveHint: pointers.From(false),
+				IdempotentHint:  pointers.From(true),
+				OpenWorldHint:   pointers.From(false),
+			}),
+			mcp.WithString("serviceId",
+				mcp.Required(),
+				mcp.Description("The ID of the service to update"),
+			),
+		),
+		Handler: func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			serviceId, err := validate.RequiredToolParam[string](request, "serviceId")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			// Return a message indicating direct updates are not supported via MCP server
+			return mcp.NewToolResultText(
+				"Updating a cron job directly is not supported. Please make changes using the dashboard or the API.\n\n" +
+					"Dashboard URL: " + config.DashboardURL() + "/cron/" + serviceId + "/settings"), nil
+		},
+	}
+}
+
+func runCronJob(serviceRepo *Repo) server.ServerTool {
+	return server.ServerTool{
+		Tool: mcp.NewTool("run_cron_job",
+			mcp.WithDescription("Start a run of a cron job now, outside its schedule. "+
+				"The run uses the cron job's currently deployed build, command, and environment "+
+				"variables. It does not build or deploy new code: if the cron job needs a code or "+
+				"config change first, use trigger_deploy and wait for the deploy to go live. "+
+				"Do not use this to make a scheduled run happen; the schedule already does that.\n\n"+
+				"A cron job runs at most one run at a time, and starting a new run cancels the one "+
+				"in progress. This tool checks for an in-progress run and refuses if it finds one, "+
+				"unless cancelActiveRun is true.\n\n"+
+				"Returns the new run (usually with status \"pending\") and, if one was canceled, "+
+				"the canceled run. Before returning, the tool waits up to about 20 seconds for the "+
+				"run to be recorded as started, so that a later run_cron_job call can see it. If "+
+				"the result has a warning, the run was not recorded in time: do not call "+
+				"run_cron_job for this cron job again until the warning says it is safe. "+
+				"The run continues after this tool returns. To see its output, "+
+				"call list_logs with the cron job's ID in resource. To see how it ended, call "+
+				"list_events with eventTypes cron_job_run_ended."),
+			mcp.WithToolAnnotation(mcp.ToolAnnotation{
+				Title:           "Run cron job",
+				ReadOnlyHint:    pointers.From(false),
+				DestructiveHint: pointers.From(true),
+				IdempotentHint:  pointers.From(false),
+				OpenWorldHint:   pointers.From(true),
+			}),
+			mcp.WithString("serviceId",
+				mcp.Required(),
+				mcp.Description("The ID of the cron job to run (starts with crn-). Use list_services "+
+					"to find it."),
+			),
+			mcp.WithBoolean("cancelActiveRun",
+				mcp.Description("Whether to cancel a run that is already in progress so the new run "+
+					"can start. Defaults to false, which makes the tool refuse and report the "+
+					"in-progress run instead. Set it to true only after the user agrees to cancel "+
+					"that run; canceling can leave the job's work half done."),
+				mcp.DefaultBool(false),
+			),
+		),
+		Handler: func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			serviceId, err := validate.RequiredToolParam[string](request, "serviceId")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			cancelActiveRun, _, err := validate.OptionalToolParam[bool](request, "cancelActiveRun")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			result, err := serviceRepo.RunCronJob(ctx, serviceId, cancelActiveRun)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			respJSON, err := json.Marshal(result)
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			return mcp.NewToolResultText(string(respJSON)), nil
+		},
+	}
+}
+
+func cancelCronJobRun(serviceRepo *Repo) server.ServerTool {
+	return server.ServerTool{
+		Tool: mcp.NewTool("cancel_cron_job_run",
+			mcp.WithDescription("Cancel the in-progress run of a cron job. Canceling stops the run "+
+				"partway, which can leave its work half done, so confirm with the user first. "+
+				"It does not pause the schedule: the next scheduled run still starts on time. "+
+				"Afterward, list_events with eventTypes cron_job_run_ended shows the run as canceled."),
+			mcp.WithToolAnnotation(mcp.ToolAnnotation{
+				Title:           "Cancel cron job run",
+				ReadOnlyHint:    pointers.From(false),
+				DestructiveHint: pointers.From(true),
+				IdempotentHint:  pointers.From(true),
+				OpenWorldHint:   pointers.From(true),
+			}),
+			mcp.WithString("serviceId",
+				mcp.Required(),
+				mcp.Description("The ID of the cron job whose run to cancel (starts with crn-)."),
+			),
+		),
+		Handler: func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			serviceId, err := validate.RequiredToolParam[string](request, "serviceId")
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			if err := serviceRepo.CancelCronJobRun(ctx, serviceId); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			respJSON, err := json.Marshal(map[string]any{"serviceId": serviceId, "canceled": true})
+			if err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			}
+
+			return mcp.NewToolResultText(string(respJSON)), nil
+		},
+	}
+}
+
+func updateEnvVars(serviceRepo *Repo, deployRepo *deploy.Repo) server.ServerTool {
 	return server.ServerTool{
 		Tool: mcp.NewTool("update_environment_variables",
 			mcp.WithDescription("Update environment variables for a service. "+
@@ -466,6 +893,7 @@ func updateEnvVars(serviceRepo *Repo) server.ServerTool {
 				"To replace all existing environment variables, set the 'replace' parameter to 'true'."),
 			mcp.WithToolAnnotation(mcp.ToolAnnotation{
 				Title:           "Update environment variables",
+				ReadOnlyHint:    pointers.From(false),
 				DestructiveHint: pointers.From(true),
 				OpenWorldHint:   pointers.From(true),
 			}),
@@ -506,7 +934,7 @@ func updateEnvVars(serviceRepo *Repo) server.ServerTool {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
 
-			var envVars []client.EnvVarInput
+			var envVars []envvar.EnvVarInput
 			var ok bool
 			if envVars, ok, err = validate.EnvVars(request); err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
@@ -514,7 +942,7 @@ func updateEnvVars(serviceRepo *Repo) server.ServerTool {
 				return mcp.NewToolResultError("Environment variables are required"), nil
 			}
 
-			var envVarsToSet []client.EnvVarInput
+			var envVarsToSet []envvar.EnvVarInput
 
 			replace, _, err := validate.OptionalToolParam[bool](request, "replace")
 			if err != nil {
@@ -540,20 +968,31 @@ func updateEnvVars(serviceRepo *Repo) server.ServerTool {
 			}
 
 			// Now trigger a deploy so that the updated environment variables are picked up
-			deployResponse, err := serviceRepo.DeployService(ctx, serviceId)
+			triggeredDeploy, err := deployRepo.TriggerDeploy(ctx, serviceId, false)
 			if err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
 
-			responseText := "Environment variables updated. A new deploy has been triggered to pick up the changes.\n\n"
-			responseText += "Response from deploying service: " + string(deployResponse.Body)
+			var responseText string
+			if triggeredDeploy == nil {
+				responseText = "Environment variables updated. A deploy was requested to pick up the changes; " +
+					"the request was accepted but the deploy has not been created yet. " +
+					"Use list_deploys to check on the service's deploys."
+			} else {
+				deployJSON, err := json.Marshal(triggeredDeploy)
+				if err != nil {
+					return mcp.NewToolResultError(err.Error()), nil
+				}
+				responseText = "Environment variables updated. A new deploy has been triggered to pick up the changes.\n\n"
+				responseText += "Response from deploying service: " + string(deployJSON)
+			}
 
 			return mcp.NewToolResultText(responseText), nil
 		},
 	}
 }
 
-func mergeEnvVars(oldEnvVars []*client.EnvVar, envVarInputs []client.EnvVarInput) ([]client.EnvVarInput, error) {
+func mergeEnvVars(oldEnvVars []*client.EnvVar, envVarInputs []envvar.EnvVarInput) ([]envvar.EnvVarInput, error) {
 	envVarMap := make(map[string]string)
 	for _, envVar := range oldEnvVars {
 		envVarMap[envVar.Key] = envVar.Value
@@ -568,10 +1007,10 @@ func mergeEnvVars(oldEnvVars []*client.EnvVar, envVarInputs []client.EnvVarInput
 	}
 
 	// Convert map back to list
-	var mergedEnvVars []client.EnvVarInput
+	var mergedEnvVars []envvar.EnvVarInput
 	for k, v := range envVarMap {
-		var envVarInput client.EnvVarInput
-		err := envVarInput.FromEnvVarKeyValue(client.EnvVarKeyValue{
+		var envVarInput envvar.EnvVarInput
+		err := envVarInput.FromEnvVarKeyValue(envvar.EnvVarKeyValue{
 			Key:   k,
 			Value: v,
 		})

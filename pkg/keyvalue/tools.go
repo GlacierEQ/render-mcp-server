@@ -28,10 +28,11 @@ func listKeyValue(keyValueRepo *Repo) server.ServerTool {
 		Tool: mcp.NewTool("list_key_value",
 			mcp.WithDescription("List all Key Value instances in your Render account"),
 			mcp.WithToolAnnotation(mcp.ToolAnnotation{
-				Title:          "List Key Value instances",
-				ReadOnlyHint:   pointers.From(true),
-				IdempotentHint: pointers.From(true),
-				OpenWorldHint:  pointers.From(true),
+				Title:           "List Key Value instances",
+				ReadOnlyHint:    pointers.From(true),
+				DestructiveHint: pointers.From(false),
+				IdempotentHint:  pointers.From(true),
+				OpenWorldHint:   pointers.From(false),
 			}),
 		),
 		Handler: func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -59,10 +60,11 @@ func getKeyValue(keyValueRepo *Repo) server.ServerTool {
 		Tool: mcp.NewTool("get_key_value",
 			mcp.WithDescription("Retrieve a Key Value instance by ID"),
 			mcp.WithToolAnnotation(mcp.ToolAnnotation{
-				Title:          "Get Key Value instance details",
-				ReadOnlyHint:   pointers.From(true),
-				IdempotentHint: pointers.From(true),
-				OpenWorldHint:  pointers.From(true),
+				Title:           "Get Key Value instance details",
+				ReadOnlyHint:    pointers.From(true),
+				DestructiveHint: pointers.From(false),
+				IdempotentHint:  pointers.From(true),
+				OpenWorldHint:   pointers.From(false),
 			}),
 			mcp.WithString("keyValueId",
 				mcp.Required(),
@@ -95,19 +97,19 @@ func createKeyValue(keyValueRepo *Repo) server.ServerTool {
 		Tool: mcp.NewTool("create_key_value",
 			mcp.WithDescription("Create a new Key Value instance in your Render account"),
 			mcp.WithToolAnnotation(mcp.ToolAnnotation{
-				Title:          "Create Key Value instance",
-				ReadOnlyHint:   pointers.From(false),
-				IdempotentHint: pointers.From(false),
-				OpenWorldHint:  pointers.From(true),
+				Title:           "Create Key Value instance",
+				ReadOnlyHint:    pointers.From(false),
+				DestructiveHint: pointers.From(false),
+				IdempotentHint:  pointers.From(false),
+				OpenWorldHint:   pointers.From(true),
 			}),
 			mcp.WithString("name",
 				mcp.Required(),
 				mcp.Description("Name of the Key Value instance"),
 			),
 			mcp.WithString("plan",
-				mcp.Required(),
 				mcp.Description("Pricing plan for the Key Value instance"),
-				mcp.Enum(mcpserver.EnumValuesFromClientType(client.KeyValuePlanFree, client.KeyValuePlanStarter, client.KeyValuePlanStandard, client.KeyValuePlanPro, client.KeyValuePlanProPlus)...),
+				mcp.Enum(mcpserver.KeyValuePlanEnumValues()...),
 				mcp.DefaultString(string(client.KeyValuePlanFree)),
 			),
 			mcp.WithString("region",
@@ -118,6 +120,10 @@ func createKeyValue(keyValueRepo *Repo) server.ServerTool {
 			mcp.WithString("maxmemoryPolicy",
 				mcp.Description("The eviction policy for the Key Value store"),
 				mcp.Enum(mcpserver.EnumValuesFromClientType(client.Noeviction, client.AllkeysLfu, client.AllkeysLru, client.AllkeysRandom, client.VolatileLfu, client.VolatileLru, client.VolatileRandom, client.VolatileTtl)...),
+			),
+			mcp.WithString("persistenceMode",
+				mcp.Description("The data persistence behavior for the Key Value store"),
+				mcp.Enum(mcpserver.EnumValuesFromClientType(client.PersistenceModeJournalSnapshot, client.PersistenceModeSnapshot, client.PersistenceModeOff)...),
 			),
 		),
 		Handler: func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
@@ -131,31 +137,41 @@ func createKeyValue(keyValueRepo *Repo) server.ServerTool {
 				return mcp.NewToolResultError(err.Error()), nil
 			}
 
-			plan, err := validate.RequiredToolParam[string](request, "plan")
-			if err != nil {
+			var keyValuePlan client.KeyValuePlan
+			if plan, ok, err := validate.OptionalToolParam[string](request, "plan"); err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
-			}
-			keyValuePlan, err := validate.KeyValuePlan(plan)
-			if err != nil {
-				return mcp.NewToolResultError(err.Error()), nil
+			} else if ok {
+				kvPlan, err := validate.KeyValuePlan(plan)
+				if err != nil {
+					return mcp.NewToolResultError(err.Error()), nil
+				}
+				keyValuePlan = *kvPlan
+			} else {
+				keyValuePlan = client.KeyValuePlanFree
 			}
 
 			createParams := client.KeyValuePOSTInput{
 				Name:    name,
 				OwnerId: ownerId,
-				Plan:    *keyValuePlan,
+				Plan:    keyValuePlan,
 			}
 
 			if region, ok, err := validate.OptionalToolParam[string](request, "region"); err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			} else if ok {
-				createParams.Region = &region
+				createParams.Region = (*client.Region)(&region)
 			}
 
 			if maxmemoryPolicy, ok, err := validate.OptionalToolParam[string](request, "maxmemoryPolicy"); err != nil {
 				return mcp.NewToolResultError(err.Error()), nil
 			} else if ok {
 				createParams.MaxmemoryPolicy = pointers.From(client.MaxmemoryPolicy(maxmemoryPolicy))
+			}
+
+			if persistenceMode, ok, err := validate.OptionalToolParam[string](request, "persistenceMode"); err != nil {
+				return mcp.NewToolResultError(err.Error()), nil
+			} else if ok {
+				createParams.PersistenceMode = pointers.From(client.PersistenceMode(persistenceMode))
 			}
 
 			keyValue, err := keyValueRepo.CreateKeyValue(ctx, createParams)

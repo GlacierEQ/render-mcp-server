@@ -45,20 +45,23 @@ func (r *Repo) listPage(ctx context.Context, params *client.ListPostgresParams) 
 		return nil, nil, err
 	}
 
-	if err := client.ErrorFromResponse(resp); err != nil {
+	body, err := client.BodyFromResponse(ctx, resp.JSON200, resp)
+	if err != nil {
 		return nil, nil, err
 	}
-	if resp.JSON200 == nil || len(*resp.JSON200) == 0 {
-		return nil, nil, nil
-	}
 
-	res := *resp.JSON200
+	res := *body
 	pgs := make([]*client.Postgres, 0, len(res))
 	for _, pg := range res {
 		pgs = append(pgs, &pg.Postgres)
 	}
 
-	return pgs, &res[len(res)-1].Cursor, nil
+	var cursor *client.Cursor
+	if len(res) > 0 {
+		cursor = &res[len(res)-1].Cursor
+	}
+
+	return pgs, cursor, nil
 }
 
 func (r *Repo) GetPostgres(ctx context.Context, id string) (*client.PostgresDetail, error) {
@@ -67,11 +70,7 @@ func (r *Repo) GetPostgres(ctx context.Context, id string) (*client.PostgresDeta
 		return nil, err
 	}
 
-	if err := client.ErrorFromResponse(resp); err != nil {
-		return nil, err
-	}
-
-	return resp.JSON200, nil
+	return client.BodyFromResponse(ctx, resp.JSON200, resp)
 }
 
 func (r *Repo) GetPostgresConnectionInfo(ctx context.Context, id string) (*client.PostgresConnectionInfo, error) {
@@ -80,11 +79,7 @@ func (r *Repo) GetPostgresConnectionInfo(ctx context.Context, id string) (*clien
 		return nil, err
 	}
 
-	if err := client.ErrorFromResponse(resp); err != nil {
-		return nil, err
-	}
-
-	return resp.JSON200, nil
+	return client.BodyFromResponse(ctx, resp.JSON200, resp)
 }
 
 func (r *Repo) CreatePostgres(ctx context.Context, input client.PostgresPOSTInput) (*client.PostgresDetail, error) {
@@ -97,11 +92,7 @@ func (r *Repo) CreatePostgres(ctx context.Context, input client.PostgresPOSTInpu
 		return nil, err
 	}
 
-	if err := client.ErrorFromResponse(resp); err != nil {
-		return nil, err
-	}
-
-	return resp.JSON201, nil
+	return client.BodyFromResponse(ctx, resp.JSON201, resp)
 }
 
 func (r *Repo) RestartPostgresDatabase(ctx context.Context, id string) error {
@@ -110,5 +101,5 @@ func (r *Repo) RestartPostgresDatabase(ctx context.Context, id string) error {
 		return err
 	}
 
-	return client.ErrorFromResponse(resp)
+	return client.ErrorFromResponse(ctx, resp)
 }

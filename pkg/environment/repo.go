@@ -2,7 +2,6 @@ package environment
 
 import (
 	"context"
-	"fmt"
 
 	"github.com/render-oss/render-mcp-server/pkg/client"
 )
@@ -25,11 +24,7 @@ func (e *Repo) GetEnvironment(ctx context.Context, id string) (*client.Environme
 		return nil, err
 	}
 
-	if resp.JSON200 == nil {
-		return nil, fmt.Errorf("unexpected response: %v", resp.Status())
-	}
-
-	return resp.JSON200, nil
+	return client.BodyFromResponse(ctx, resp.JSON200, resp)
 }
 
 func (e *Repo) ListEnvironments(ctx context.Context, params *client.ListEnvironmentsParams) ([]*client.Environment, error) {
@@ -42,18 +37,21 @@ func (e *Repo) listPage(ctx context.Context, params *client.ListEnvironmentsPara
 		return nil, nil, err
 	}
 
-	if err := client.ErrorFromResponse(resp); err != nil {
+	body, err := client.BodyFromResponse(ctx, resp.JSON200, resp)
+	if err != nil {
 		return nil, nil, err
 	}
-	if resp.JSON200 == nil || len(*resp.JSON200) == 0 {
-		return nil, nil, nil
-	}
 
-	res := *resp.JSON200
-	envs := make([]*client.Environment, 0, len(*resp.JSON200))
-	for _, projectWithCursor := range *resp.JSON200 {
+	res := *body
+	envs := make([]*client.Environment, 0, len(res))
+	for _, projectWithCursor := range res {
 		envs = append(envs, &projectWithCursor.Environment)
 	}
 
-	return envs, &res[len(res)-1].Cursor, nil
+	var cursor *client.Cursor
+	if len(res) > 0 {
+		cursor = &res[len(res)-1].Cursor
+	}
+
+	return envs, cursor, nil
 }
